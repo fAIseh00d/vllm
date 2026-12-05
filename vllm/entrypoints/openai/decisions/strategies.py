@@ -869,6 +869,17 @@ class LiquidStrategy(NextTokenStrategy):
         return f"{state}\n\n\nQUESTION:\n{ask}" if state else ask
 
 
+_D1_LETTERS = tuple(chr(ord("A") + i) for i in range(26))
+_D1_PAIRS = tuple(a + b for a in _D1_LETTERS for b in _D1_LETTERS)
+_D1_FALLBACK_POOL = (
+    list(_D1_LETTERS)
+    + [f"{i:02d}" for i in range(100)]
+    + [chr(c) for c in range(ord("a"), ord("z") + 1)]
+    + [f"#{i}" for i in range(200)]
+    + list(_D1_PAIRS)
+)
+
+
 class LiquidD1Strategy(LiquidStrategy):
     """LiquidAI d1 models on LFM3-VL. Each read is one prompt the model reads
     both ways, and its label scores go through the checkpoint's
@@ -907,6 +918,67 @@ class LiquidD1Strategy(LiquidStrategy):
         if getattr(hf_config, "d1_attention", None) == "set":
             set_size = getattr(hf_config, "d1_set_size", None) or 4
             self.set_size = min(set_size, MAX_SET_QUESTIONS)
+
+    # d1's own option codes (prompt.option_codes / aliases): A..Z, then for scheme 2
+    # (d1_codes) AA, AB..; a code that is not one distinct token falls back to the
+    # first free entry of the checkpoint's pool.
+    def limits(self) -> DecisionLimits:
+        n = 26 + 26 * 26 if self.code_scheme == 2 else 100
+        return DecisionLimits(max_questions=64, max_options=n, labeled=False)
+
+    @cached_property
+    def code_scheme(self) -> int:
+        hf_config = self.context.engine_client.model_config.hf_config
+        return getattr(hf_config, "d1_codes", None) or 1
+
+    def _aliases(self, question: Question) -> list[tuple[str, int]]:
+        names = [o.name.strip() for o in question.options]
+        if names and all(len(n) == 1 and n.isalpha() for n in names):
+            codes = names
+        elif len(names) <= 26:
+            codes = list(_D1_LETTERS[: len(names)])
+        elif self.code_scheme == 2:
+            codes = (list(_D1_LETTERS) + list(_D1_PAIRS))[: len(names)]
+        else:
+            codes = [f"{i:02d}" for i in range(len(names))]
+        cache = self.__dict__.setdefault("_alias_cache", {})
+        key = tuple(codes)
+        if key not in cache:
+            tokenizer = self._tokenizer()
+            used: set[int] = set()
+            out: list[tuple[str, int]] = []
+
+            def take(raw: str) -> bool:
+                enc = tokenizer.encode(raw, add_special_tokens=False)
+                if len(enc) != 1 or enc[0] in used:
+                    return False
+                out.append((raw, enc[0]))
+                used.add(enc[0])
+                return True
+
+            for code in codes:
+                if not take(code) and not any(take(raw) for raw in _D1_FALLBACK_POOL):
+                    raise StructuredDecisionError(
+                        f"question {question.id!r}: no single-token code left for "
+                        f"{len(codes)} options"
+                    )
+            cache[key] = out
+        return cache[key]
+
+    def _codes(self, question: Question) -> list[str]:  # type: ignore[override]
+        return [code for code, _ in self._aliases(question)]
+
+    def _label_groups(self, question: Question) -> list[list[int]]:
+        """As the checkpoint's `prompt.readout_ids`: a choice scores each option's
+        code token and its spaced form, max-pooled; forms may repeat across
+        options, as there."""
+        if question.type.name != "choice":
+            return super()._label_groups(question)
+        groups = []
+        for code, tid in self._aliases(question):
+            extra = self._single_tokens([f" {code}"])
+            groups.append([tid] + [i for i in extra if i != tid])
+        return groups
 
     def _content(self, state: str, question: Question) -> str:
         content, n = super()._content(state, question), 1
